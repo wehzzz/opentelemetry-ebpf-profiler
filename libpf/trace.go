@@ -6,10 +6,12 @@ package libpf // import "go.opentelemetry.io/ebpf-profiler/libpf"
 import (
 	"encoding/binary"
 	"hash/maphash"
+	"iter"
 	"unique"
 
 	"github.com/zeebo/xxh3"
 
+	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
 	"go.opentelemetry.io/ebpf-profiler/stringutil"
 )
 
@@ -118,12 +120,75 @@ type Frame struct {
 	Type FrameType
 }
 
-// Frames is a list of interned frames.
-type Frames []unique.Handle[Frame]
+// Frames is a sequence of frames backed by a single FrameTable.
+// The zero value is empty and ready to use: calling Append lazily creates a
+// standalone FrameTable.
+type Frames struct {
+	table *FrameTable
+	ids   []FrameID
+}
 
-// Append interns and appends a frame to the slice of frames.
+// NewFrames creates a Frames bound to table with initial slice capacity.
+func NewFrames(table *FrameTable, capacity int) Frames {
+	var ids []FrameID
+	if capacity > 0 {
+		ids = make([]FrameID, 0, capacity)
+	}
+	return Frames{table: table, ids: ids}
+}
+
+// MakeFrames creates a standalone Frames with initial slice capacity.
+func MakeFrames(capacity int) Frames {
+	return NewFrames(NewFrameTable(), capacity)
+}
+
+// Append interns frame into the backing FrameTable and appends its FrameID.
 func (frames *Frames) Append(frame *Frame) {
-	*frames = append(*frames, unique.Make(*frame))
+	if frames.table == nil {
+		frames.table = NewFrameTable()
+	}
+	frames.ids = append(frames.ids, frames.table.Append(frame))
+}
+
+// AppendID appends an already-interned FrameID belonging to frames.Table().
+func (frames *Frames) AppendID(id FrameID) {
+	frames.ids = append(frames.ids, id)
+}
+
+// AppendIDs appends already-interned FrameIDs belonging to frames.Table().
+func (frames *Frames) AppendIDs(ids []FrameID) {
+	frames.ids = append(frames.ids, ids...)
+}
+
+// Len returns the number of frames in the sequence.
+func (frames Frames) Len() int {
+	return len(frames.ids)
+}
+
+// At reconstructs and returns the i-th Frame value.
+func (frames Frames) At(i int) Frame {
+	return frames.table.Frame(frames.ids[i])
+}
+
+// All returns an iterator over the reconstructed Frame values.
+func (frames Frames) All() iter.Seq[Frame] {
+	return func(yield func(Frame) bool) {
+		for _, id := range frames.ids {
+			if !yield(frames.table.Frame(id)) {
+				return
+			}
+		}
+	}
+}
+
+// Table returns the backing FrameTable, or nil if frames is empty and unbound.
+func (frames Frames) Table() *FrameTable {
+	return frames.table
+}
+
+// IDs returns the dense FrameID slice referencing Table().
+func (frames Frames) IDs() []FrameID {
+	return frames.ids
 }
 
 // Trace represents a stack trace.
@@ -132,14 +197,23 @@ type Trace struct {
 	Frames       Frames
 
 	// cachedHash memoizes the result of Hash().
-	// invalidTraceHash means the hash has not been computed yet.
+	// InvalidTraceHash means the hash has not been computed yet.
 	cachedHash TraceHash
 }
 
 var customLabelHashSeed = maphash.MakeSeed()
 
-// frameHashLen is the size of the fixed-width per-frame record hashed by Hash.
-const frameHashLen = 53
+// traceHashSmallCap and traceHashStackCap size two-tier stack buffers for
+// Trace.Hash so common <=32-frame traces zero half the stack bytes of 64-frame
+// traces while avoiding heap allocations up to 64 frames.
+const (
+	traceHashSmallCap   = 32
+	traceHashStackCap   = 64
+	traceHashLabelExtra = 2 // 16 bytes >= 9-byte label tail (8B hash + 1B tag)
+	bytesPerHashWord    = 8
+	labelTailBytes      = bytesPerHashWord + 1
+	labelDomainTag      = 1
+)
 
 // Hash returns a cached hash of the frames and custom labels for internal use.
 // Mutations after the first call are not reflected.
@@ -147,45 +221,62 @@ func (t *Trace) Hash() TraceHash {
 	if t.cachedHash != InvalidTraceHash {
 		return t.cachedHash
 	}
-	var buf [frameHashLen]byte
-	h := xxh3.New128()
-	for _, uniqueFrame := range t.Frames {
-		// Hash content, not the handle pointer, so the hash survives the
-		// frame being collected and re-interned.
-		frame := uniqueFrame.Value()
-		fileID := FileID{}
-		if frame.Mapping.Valid() {
-			fileID = frame.Mapping.Value().File.Value().FileID
-		}
-		binary.LittleEndian.PutUint64(buf[0:], fileID.Hi())
-		binary.LittleEndian.PutUint64(buf[8:], fileID.Lo())
-		binary.LittleEndian.PutUint64(buf[16:], uint64(frame.AddressOrLineno))
-		binary.LittleEndian.PutUint64(buf[24:], uint64(frame.SourceLine))
-		binary.LittleEndian.PutUint64(buf[32:], uint64(frame.SourceColumn))
-		binary.LittleEndian.PutUint32(buf[40:], frame.FunctionOffset)
-		buf[44] = byte(frame.Type)
-		functionName := frame.FunctionName.String()
-		sourceFile := frame.SourceFile.String()
-		// Length prefixes keep string boundaries unambiguous, as both may contain NUL.
-		binary.LittleEndian.PutUint32(buf[45:], uint32(len(functionName)))
-		binary.LittleEndian.PutUint32(buf[49:], uint32(len(sourceFile)))
-		_, _ = h.Write(buf[:])
-		_, _ = h.WriteString(functionName)
-		_, _ = h.WriteString(sourceFile)
-	}
-	if len(t.CustomLabels) > 0 {
-		var labelsHash uint64
+	frameCount := len(t.Frames.ids)
+	hasLabels := len(t.CustomLabels) > 0
+
+	var labelsHash uint64
+	if hasLabels {
 		// XOR makes label order irrelevant; map keys are unique.
 		for key, value := range t.CustomLabels {
 			labelsHash ^= maphash.Comparable(customLabelHashSeed, [2]String{key, value})
 		}
-		binary.LittleEndian.PutUint64(buf[:8], labelsHash)
-		_, _ = h.Write(buf[:8])
 	}
-	// Avoid a heap allocation by reusing the stack-allocated buffer.
-	traceHash, _ := TraceHashFromBytes(h.Sum(buf[:0]))
+
+	var digest xxh3.Uint128
+	switch {
+	case frameCount <= traceHashSmallCap:
+		var stackWords [traceHashSmallCap + traceHashLabelExtra]uint64
+		digest = hashFrameIDs(stackWords[:], t.Frames, hasLabels, labelsHash)
+	case frameCount <= traceHashStackCap:
+		var stackWords [traceHashStackCap + traceHashLabelExtra]uint64
+		digest = hashFrameIDs(stackWords[:], t.Frames, hasLabels, labelsHash)
+	default:
+		words := make([]uint64, frameCount+traceHashLabelExtra)
+		digest = hashFrameIDs(words, t.Frames, hasLabels, labelsHash)
+	}
+
+	traceHash := NewTraceHash(digest.Hi, digest.Lo)
 	t.cachedHash = traceHash
 	return traceHash
+}
+
+func hashFrameIDs(
+	words []uint64,
+	frames Frames,
+	hasLabels bool,
+	labelsHash uint64,
+) xxh3.Uint128 {
+	ids := frames.ids
+	frameCount := len(ids)
+	if frameCount > 0 {
+		// One atomic directory load for the entire stack trace.
+		chunks := *frames.table.hashes.dir.Load()
+		_ = words[frameCount-1]
+		for i, id := range ids {
+			idx := uint32(id) - 1
+			words[i] = chunks[idx>>chunkShift][idx&chunkMask]
+		}
+	}
+	total := frameCount * bytesPerHashWord
+	buf := pfunsafe.FromSlice(words)
+	if hasLabels {
+		binary.LittleEndian.PutUint64(buf[total:], labelsHash)
+		// Odd-byte domain tag ensures a trace with labels (length 8*n+9) can
+		// never collide with any label-less trace (length 8*m).
+		buf[total+bytesPerHashWord] = labelDomainTag
+		total += labelTailBytes
+	}
+	return xxh3.Hash128(buf[:total])
 }
 
 type EbpfFrame []uint64

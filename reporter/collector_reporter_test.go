@@ -90,7 +90,7 @@ func TestCollectorReporterShutdown(t *testing.T) {
 		profileTypeProbe: {
 			{}: {
 				Frames: func() libpf.Frames {
-					frames := make(libpf.Frames, 0, 1)
+					frames := libpf.MakeFrames(1)
 					frames.Append(&libpf.Frame{
 						Type:            libpf.KernelFrame,
 						AddressOrLineno: 0xef,

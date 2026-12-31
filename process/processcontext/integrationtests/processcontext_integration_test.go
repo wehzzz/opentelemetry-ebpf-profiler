@@ -256,8 +256,8 @@ func Test_ProcessContext(t *testing.T) {
 // initial mappings scan completed. A resync queued during it may still find a
 // later publication.
 func hasFrameInFile(frames libpf.Frames, fileName string) bool {
-	for _, f := range frames {
-		m := f.Value().Mapping
+	for f := range frames.All() {
+		m := f.Mapping
 		if m.Valid() && m.Value().File.Value().FileName.String() == fileName {
 			return true
 		}

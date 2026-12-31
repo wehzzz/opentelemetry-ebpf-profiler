@@ -76,21 +76,32 @@ func (pm *ProcessManager) decodeTrace(e *traceEvent) error {
 		return err
 	}
 
-	goLabelData, err := vd.bytes(ptr.Golang_label_end, "golang label")
+	if err := pm.decodeTraceLabels(e, &vd, ptr.Golang_label_end, ptr.Thread_label_end); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (pm *ProcessManager) decodeTraceLabels(
+	e *traceEvent,
+	vd *variableDataDecoder,
+	golangLabelEnd, threadLabelEnd uint16,
+) error {
+	goLabelData, err := vd.bytes(golangLabelEnd, "golang label")
 	if err != nil {
 		return err
 	}
-	payload, err := vd.bytes(ptr.Thread_label_end, "thread label")
+	payload, err := vd.bytes(threadLabelEnd, "thread label")
 	if err != nil {
 		return err
 	}
 	if len(payload) > 0 {
 		decoder := pm.ThreadLabelDecoderForPID(e.PID)
-		e.CustomLabels = pm.threadLabels.resolve(payload, decoder)
+		e.CustomLabels = pm.traceLabels.thread.resolve(payload, decoder)
 	}
 	// Merge Go labels last so they take precedence on duplicate keys.
 	if len(goLabelData) > 0 {
-		e.CustomLabels = pm.customLabels.decode(goLabelData, e.CustomLabels)
+		e.CustomLabels = pm.traceLabels.custom.decode(goLabelData, e.CustomLabels)
 	}
 	return nil
 }

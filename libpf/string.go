@@ -3,29 +3,36 @@
 
 package libpf // import "go.opentelemetry.io/ebpf-profiler/libpf"
 
-import (
-	"unique"
-)
+import "strings"
 
-// String is an interned string. This is a wrapper for unique.Handle[string],
-// but provides String() to be usable as printf, and also treats the default
-// initializer as the empty string.
+// String is an owned immutable string value. Its zero value (NullString)
+// represents the empty string.
 type String struct {
-	value unique.Handle[string]
+	value string
 }
 
-var NullString = String{unique.Handle[string]{}}
+// NullString represents the empty String.
+var NullString = String{}
 
+// Intern returns an owned String copy of str. Cloning detaches the returned
+// value from transient backing buffers (such as pfunsafe.ToString views).
 func Intern(str string) String {
 	if str == "" {
 		return NullString
 	}
-	return String{unique.Make(str)}
+	return String{value: strings.Clone(str)}
 }
 
-func (s String) String() string {
-	if s == NullString {
-		return ""
+// StringFromOwned wraps an already-owned immutable Go string without cloning.
+// Callers must guarantee str does not alias a mutable or reused buffer.
+func StringFromOwned(str string) String {
+	if str == "" {
+		return NullString
 	}
-	return s.value.Value()
+	return String{value: str}
+}
+
+// String returns the underlying Go string.
+func (s String) String() string {
+	return s.value
 }

@@ -173,7 +173,7 @@ func newTestFrames(extraFrame bool) libpf.Frames {
 			FileID: libpf.NewFileID(2, 3),
 		}),
 	})
-	frames := make(libpf.Frames, 0, 5)
+	frames := libpf.MakeFrames(5)
 	frames.Append(&libpf.Frame{
 		Type:            libpf.KernelFrame,
 		AddressOrLineno: 0xef,
@@ -398,7 +398,7 @@ func singleFrameTrace(ty libpf.FrameType, mapping libpf.FrameMapping,
 	lineno libpf.AddressOrLineno, funcName string, sourceFile libpf.String,
 	sourceLine libpf.SourceLineno,
 ) libpf.Frames {
-	frames := make(libpf.Frames, 0, 1)
+	frames := libpf.MakeFrames(1)
 	frames.Append(&libpf.Frame{
 		Type:            ty,
 		AddressOrLineno: lineno,
@@ -612,7 +612,7 @@ func TestGenerate_StringAndFunctionTablePopulation(t *testing.T) {
 func singleFrameNative(mappingFile libpf.FrameMappingFile, lineno libpf.AddressOrLineno,
 	mappingStart, mappingEnd libpf.Address, mappingFileOffset uint64,
 ) libpf.Frames {
-	frames := make(libpf.Frames, 0, 1)
+	frames := libpf.MakeFrames(1)
 	frames.Append(&libpf.Frame{
 		Type:            libpf.NativeFrame,
 		AddressOrLineno: lineno,
@@ -1581,5 +1581,81 @@ func TestGenerate_SampleAttributes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestGenerateMultiTableAndConcurrentAppend verifies OTLP dictionary dedup and
+// orphan checks across multiple FrameTables (epoch rotation + snapshots), zero
+// Frame{}, valid empty FrameMapping, build IDs, and concurrent Appends (-race).
+func TestGenerateMultiTableAndConcurrentAppend(t *testing.T) {
+	d, err := New(nil)
+	require.NoError(t, err)
+
+	sharedMapping := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
+			FileID: libpf.NewFileID(11, 22), FileName: libpf.Intern("/usr/lib/libshared.so"),
+			GnuBuildID: "gnu-build-abc", GoBuildID: "go-build-xyz",
+		}),
+		Start: 0x400000, End: 0x500000, FileOffset: 0x1000,
+	})
+	validEmptyMapping := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{}),
+	})
+
+	buildStack := func(tbl *libpf.FrameTable) libpf.Frames {
+		f := libpf.NewFrames(tbl, 3)
+		f.Append(&libpf.Frame{
+			Type: libpf.GoFrame, AddressOrLineno: 0x401000, Mapping: sharedMapping,
+			FunctionName: libpf.Intern("svc.Handle"), SourceFile: libpf.Intern("svc/handle.go"),
+			SourceLine: 42, SourceColumn: 3,
+		})
+		f.Append(&libpf.Frame{Type: libpf.NativeFrame, AddressOrLineno: 0x1234, Mapping: validEmptyMapping})
+		f.Append(&libpf.Frame{}) // maps to LocationTable index 0 (tests idx+1 cache sentinel)
+		return f
+	}
+
+	epoch0, epoch1 := libpf.NewFrameTable(), libpf.NewFrameTable()
+	frames0, frames1 := buildStack(epoch0), buildStack(epoch1)
+	tr0, tr1 := &libpf.Trace{Frames: frames0}, &libpf.Trace{Frames: frames1}
+	require.Equal(t, tr0.Hash(), tr1.Hash())
+
+	ts := uint64(testCollectionStart.UnixNano())
+	tree := samples.TraceEventsTree{
+		{ExecutablePath: libpf.Intern("/bin/app"), PID: 100}: samples.ResourceToProfiles{
+			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileTypeSampling: {
+					{Hash: tr1.Hash(), TID: 1}: {Frames: frames1, Timestamps: []uint64{ts}, Values: []int64{1}},
+					{Hash: tr1.Hash(), TID: 2}: {Frames: frames1, Timestamps: []uint64{ts}, Values: []int64{1}},
+				},
+			},
+			Snapshots: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileTypeOffCPU:   {{Hash: tr0.Hash()}: {Frames: frames0, Values: []int64{500}}},
+				profileTypeSampling: {{Hash: tr0.Hash()}: {Frames: frames0, Values: []int64{1}}},
+			},
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 500 {
+			epoch1.Append(&libpf.Frame{
+				Type: libpf.NativeFrame, AddressOrLineno: libpf.AddressOrLineno(0x600000 + i*16),
+				Mapping: sharedMapping, FunctionName: libpf.Intern("concurrent.Fn"),
+			})
+		}
+	}()
+
+	profiles, err := testGenerate(d, tree, "agent", "v1")
+	<-done
+	require.NoError(t, err)
+	checkConformance(t, profiles)
+
+	dic := profiles.Dictionary()
+	assert.Equal(t, 3, dic.MappingTable().Len())
+	assert.Equal(t, 3, dic.LocationTable().Len())
+	assert.Equal(t, 2, dic.StackTable().Len())
+	for i := range dic.StringTable().Len() {
+		assert.NotContains(t, []string{"gnu-build-abc", "go-build-xyz"}, dic.StringTable().At(i))
 	}
 }

@@ -165,7 +165,7 @@ func TestDecodeTraceLabelSections(t *testing.T) {
 					libpf.Intern("tenant"): libpf.Intern("go"),
 				}, trace.CustomLabels)
 			}
-			require.Equal(t, tc.wantDrop, pmv.threadLabels.labelsNoDecoder.Load())
+			require.Equal(t, tc.wantDrop, pmv.traceLabels.thread.labelsNoDecoder.Load())
 		})
 	}
 }
