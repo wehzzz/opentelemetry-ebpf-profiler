@@ -62,16 +62,20 @@ func BenchmarkGolang(b *testing.B) {
 			b.Fatalf("Failed to symbolize 0x%x: %v", pc, err)
 		}
 
-		if len(frames) != 1 {
-			b.Fatalf("Expected a single entry but got %d", len(frames))
-		}
-		for _, uniqueFrame := range frames {
-			f := uniqueFrame.Value()
-			// The returned anonymous function has the suffic 'func1'.
-			// Therefore check only for a matching prefix.
-			if !strings.HasPrefix(f.FunctionName.String(), fn.Name()) {
-				b.Fatalf("Expected '%s()' but got '%s()'", fn, f.FunctionName)
-			}
+		assertSymbolizedFramePrefix(b, frames, fn)
+	}
+}
+
+func assertSymbolizedFramePrefix(b *testing.B, frames libpf.Frames, fn *runtime.Func) {
+	b.Helper()
+	if frames.Len() != 1 {
+		b.Fatalf("Expected a single entry but got %d", frames.Len())
+	}
+	for f := range frames.All() {
+		// The returned anonymous function has the suffix 'func1'.
+		// Therefore check only for a matching prefix.
+		if !strings.HasPrefix(f.FunctionName.String(), fn.Name()) {
+			b.Fatalf("Expected '%s()' but got '%s()'", fn, f.FunctionName)
 		}
 	}
 }

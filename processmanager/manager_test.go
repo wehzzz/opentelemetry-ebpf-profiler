@@ -8,10 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unique"
 	"unsafe"
 
-	lru "github.com/elastic/go-freelru"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -70,8 +68,10 @@ func TestNewConfiguresFrameCacheSize(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(pm.Close)
 
-	pm.frameCache.Add(frameCacheKey{data: [3]uint64{1}}, libpf.Frames{})
-	pm.frameCache.Add(frameCacheKey{data: [3]uint64{2}}, libpf.Frames{})
+	k1 := frameCacheKey{data: [3]uint64{1}}
+	k2 := frameCacheKey{data: [3]uint64{2}}
+	pm.frameCache.Add(&k1, nil)
+	pm.frameCache.Add(&k2, nil)
 	require.Equal(t, 1, pm.frameCache.Len())
 }
 
@@ -125,20 +125,21 @@ func TestNewSeparatesCapturedAndReportedEnvVars(t *testing.T) {
 }
 
 func TestKernelFramesUseSharedFrameCacheHit(t *testing.T) {
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](1024, hashFrameCacheKey)
+	fc, err := newFrameCache(1024)
 	require.NoError(t, err)
 
 	const address = libpf.Address(0x1234)
-	cachedFrame := unique.Make(libpf.Frame{
+	cachedID := fc.ActiveTable().Append(&libpf.Frame{
 		Type:            libpf.KernelFrame,
 		AddressOrLineno: 12,
 		FunctionName:    libpf.Intern("cached"),
 	})
-	frameCache.Add(kernelFrameCacheKey(address, kallsyms.Generation(0)), libpf.Frames{cachedFrame})
+	k := kernelFrameCacheKey(address, kallsyms.Generation(0))
+	fc.Add(&k, []libpf.FrameID{cachedID})
 
 	capture := &traceCapture{}
 	pm := &ProcessManager{
-		frameCache:    frameCache,
+		frameCache:    fc,
 		kernelSymbols: fakeKernelSymbols{},
 		traceReporter: capture,
 	}
@@ -150,8 +151,8 @@ func TestKernelFramesUseSharedFrameCacheHit(t *testing.T) {
 	}
 
 	require.Len(t, capture.traces, 2)
-	require.Len(t, capture.traces[0].Frames, 1)
-	frame := capture.traces[0].Frames[0].Value()
+	require.Equal(t, 1, capture.traces[0].Frames.Len())
+	frame := capture.traces[0].Frames.At(0)
 	assert.Equal(t, libpf.KernelFrame, frame.Type)
 	assert.Equal(t, "cached", frame.FunctionName.String())
 	assert.Equal(t, libpf.AddressOrLineno(12), frame.AddressOrLineno)
@@ -161,21 +162,22 @@ func TestKernelFramesUseSharedFrameCacheHit(t *testing.T) {
 }
 
 func TestKernelFrameCacheIgnoresInvalidEntries(t *testing.T) {
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](1024, hashFrameCacheKey)
+	fc, err := newFrameCache(1024)
 	require.NoError(t, err)
 
 	const address = libpf.Address(0x1234)
 	const staleGeneration = kallsyms.Generation(2)
-	cachedFrame := unique.Make(libpf.Frame{
+	cachedID := fc.ActiveTable().Append(&libpf.Frame{
 		Type:            libpf.KernelFrame,
 		AddressOrLineno: 0,
 		FunctionName:    libpf.Intern("cached"),
 	})
-	frameCache.Add(kernelFrameCacheKey(address, staleGeneration), libpf.Frames{cachedFrame})
+	k := kernelFrameCacheKey(address, staleGeneration)
+	fc.Add(&k, []libpf.FrameID{cachedID})
 
 	capture := &traceCapture{}
 	pm := &ProcessManager{
-		frameCache:    frameCache,
+		frameCache:    fc,
 		kernelSymbols: fakeKernelSymbols{},
 		traceReporter: capture,
 	}
@@ -185,11 +187,11 @@ func TestKernelFrameCacheIgnoresInvalidEntries(t *testing.T) {
 	}, nil)
 
 	require.Len(t, capture.traces, 1)
-	require.Len(t, capture.traces[0].Frames, 1)
-	if capture.traces[0].Frames[0] == cachedFrame {
+	require.Equal(t, 1, capture.traces[0].Frames.Len())
+	if capture.traces[0].Frames.IDs()[0] == cachedID {
 		t.Fatalf("expected stale cache entry to be ignored")
 	}
-	frame := capture.traces[0].Frames[0].Value()
+	frame := capture.traces[0].Frames.At(0)
 	assert.Equal(t, libpf.KernelFrame, frame.Type)
 	assert.Empty(t, frame.FunctionName.String())
 	assert.Equal(t, libpf.AddressOrLineno(address-1), frame.AddressOrLineno)
@@ -233,7 +235,7 @@ func TestFrameCacheCrossProcessPollution(t *testing.T) {
 
 	goODID := util.OnDiskFileIdentifier{DeviceID: 1, InodeNum: 1}
 
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](1024, hashFrameCacheKey)
+	frameCache, err := newFrameCache(1024)
 	require.NoError(t, err)
 
 	goMappings := []Mapping{
@@ -301,9 +303,9 @@ func TestFrameCacheCrossProcessPollution(t *testing.T) {
 
 	require.Len(t, capture.traces, 1)
 	goTrace := capture.traces[0]
-	require.NotEmpty(t, goTrace.Frames)
+	require.Positive(t, goTrace.Frames.Len())
 
-	goFrame := goTrace.Frames[0].Value()
+	goFrame := goTrace.Frames.At(0)
 	assert.Equal(t, libpf.NativeFrame, goFrame.Type)
 	assert.Empty(t, goFrame.FunctionName.String())
 
@@ -316,9 +318,9 @@ func TestFrameCacheCrossProcessPollution(t *testing.T) {
 
 	require.Len(t, capture.traces, 2)
 	catTrace := capture.traces[1]
-	require.NotEmpty(t, catTrace.Frames)
+	require.Positive(t, catTrace.Frames.Len())
 
-	catFrame := catTrace.Frames[0].Value()
+	catFrame := catTrace.Frames.At(0)
 	assert.Equal(t, libpf.NativeFrame, catFrame.Type)
 	assert.Empty(t, catFrame.FunctionName.String())
 }
@@ -330,7 +332,7 @@ func TestFrameCacheSharesNativeFallbackFramesAcrossProcesses(t *testing.T) {
 		[]byte{0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE})
 	require.NoError(t, err)
 
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](1024, hashFrameCacheKey)
+	frameCache, err := newFrameCache(1024)
 	require.NoError(t, err)
 
 	mappings := []Mapping{
@@ -371,27 +373,16 @@ func TestFrameCacheSharesNativeFallbackFramesAcrossProcesses(t *testing.T) {
 
 	require.Len(t, capture.traces, 2)
 
-	require.NotEmpty(t, capture.traces[0].Frames)
-	frame0 := capture.traces[0].Frames[0].Value()
+	require.Positive(t, capture.traces[0].Frames.Len())
+	frame0 := capture.traces[0].Frames.At(0)
 	assert.Equal(t, libpf.NativeFrame, frame0.Type)
 	assert.Empty(t, frame0.FunctionName.String())
 
-	require.NotEmpty(t, capture.traces[1].Frames)
-	frame1 := capture.traces[1].Frames[0].Value()
+	require.Positive(t, capture.traces[1].Frames.Len())
+	frame1 := capture.traces[1].Frames.At(0)
 	assert.Equal(t, libpf.NativeFrame, frame1.Type)
 	assert.Empty(t, frame1.FunctionName.String())
 
 	assert.Equal(t, uint64(1), pm.frameCacheMiss.Load())
 	assert.Equal(t, uint64(1), pm.frameCacheHit.Load())
-}
-
-func BenchmarkHashFrameCacheKey(b *testing.B) {
-	key := frameCacheKey{
-		pid:  123,
-		data: [3]uint64{0xfeedbabefeedbabe, 0xbeefbeefbeefbeef, 0xdeaddeaddeaddead},
-	}
-
-	for b.Loop() {
-		hashFrameCacheKey(key)
-	}
 }

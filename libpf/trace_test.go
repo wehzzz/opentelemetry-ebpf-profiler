@@ -94,7 +94,7 @@ func TestTraceHashCustomLabels(t *testing.T) {
 	assert.NotEqual(t, hash, differentFrames.Hash())
 
 	trace.CustomLabels[Intern("first")] = Intern("changed")
-	trace.Frames = nil
+	trace.Frames = Frames{}
 	assert.Equal(t, hash, trace.Hash())
 }
 

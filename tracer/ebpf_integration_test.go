@@ -152,8 +152,8 @@ func (h *testTraceHooks) PostHandleTrace(ctx *pm.TraceContext, tr *libpf.Trace) 
 		return
 	}
 	observed := observedTrace{contextValues: slices.Clone(ctx.ContextValues)}
-	for _, uniqueFrame := range tr.Frames {
-		switch frame := uniqueFrame.Value(); frame.Type {
+	for frame := range tr.Frames.All() {
+		switch frame.Type {
 		case libpf.KernelFrame:
 			observed.numKernelFrames++
 		default:

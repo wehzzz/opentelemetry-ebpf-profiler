@@ -9,11 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"time"
 
 	lru "github.com/elastic/go-freelru"
-	"github.com/zeebo/xxh3"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 
@@ -24,7 +22,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/interpreter/threadcontext"
 	"go.opentelemetry.io/ebpf-profiler/kallsyms"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
-	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
 	"go.opentelemetry.io/ebpf-profiler/lpm"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/nativeunwind"
@@ -47,8 +44,8 @@ const (
 	// TTL of entries in the LRU cache holding the executables' ELF information.
 	elfInfoCacheTTL = 6 * time.Hour
 
-	// DefaultFrameCacheSize is the default maximum size of the LRU cache for frames.
-	DefaultFrameCacheSize uint32 = 16384
+	// DefaultFrameCacheSize is the default maximum size of the frame cache.
+	DefaultFrameCacheSize uint32 = 65536
 )
 
 // dummyPrefix is the LPM prefix installed to indicate the process is known
@@ -103,7 +100,7 @@ func New(cfg Config) (*ProcessManager, error) {
 	}
 	elfInfoCache.SetLifetime(elfInfoCacheTTL)
 
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](cfg.FrameCacheSize, hashFrameCacheKey)
+	frameCache, err := newFrameCache(cfg.FrameCacheSize)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create frameCache: %v", err)
 	}
@@ -241,8 +238,8 @@ func collectInterpreterMetrics(ctx context.Context, pm *ProcessManager,
 
 		pm.eim.UpdateMetricSummary(summary)
 		pm.metricsAddSlice(metricSummaryToSlice(summary))
-		pm.metricsAddSlice(pm.customLabels.getAndResetMetrics())
-		pm.metricsAddSlice(pm.threadLabels.getAndResetMetrics())
+		pm.metricsAddSlice(pm.traceLabels.custom.getAndResetMetrics())
+		pm.metricsAddSlice(pm.traceLabels.thread.getAndResetMetrics())
 	})
 }
 
@@ -279,39 +276,6 @@ func (pm *ProcessManager) symbolizeFrame(pid libpf.PID, data []uint64, frames *l
 	}
 
 	return errSymbolizationNotSupported
-}
-
-func (pm *ProcessManager) appendKernelFrames(addrs []uint64, dst *libpf.Frames) (uint64, uint64) {
-	var cacheHit, cacheMiss uint64
-
-	snapshot := pm.kernelSymbols.Snapshot()
-	for _, addr := range addrs {
-		address := libpf.Address(addr)
-		// Kernel/module symbols are the common case. BPF JIT addresses do not
-		// overlap module ranges, so cache probe order does not change
-		// ResolveAddress precedence.
-		if cached, ok := pm.frameCache.Get(kernelFrameCacheKey(address, snapshot.KernelGeneration())); ok {
-			cacheHit++
-			*dst = append(*dst, cached...)
-			continue
-		}
-		if cached, ok := pm.frameCache.Get(kernelFrameCacheKey(address, snapshot.BPFGeneration())); ok {
-			cacheHit++
-			*dst = append(*dst, cached...)
-			continue
-		}
-
-		resolution, resolved := snapshot.ResolveAddress(address)
-		frame, cacheable := symbolizeKernelFrame(address, resolution)
-		if resolved && cacheable {
-			cacheMiss++
-			pm.frameCache.Add(kernelFrameCacheKey(address, resolution.Generation), libpf.Frames{frame})
-		}
-
-		*dst = append(*dst, frame)
-	}
-
-	return cacheHit, cacheMiss
 }
 
 // convertFrame converts one host Frame to one or more libpf.Frames. It returns true
@@ -367,10 +331,6 @@ func (pm *ProcessManager) convertFrame(pid libpf.PID, ef libpf.EbpfFrame, dst *l
 		dst.Append(&libpf.Frame{Type: ef.Type()})
 	}
 	return false
-}
-
-func hashFrameCacheKey(fk frameCacheKey) uint32 {
-	return uint32(xxh3.Hash(pfunsafe.FromPointer(&fk)))
 }
 
 // HandleTrace is the drop point for a raw trace_events ring buffer record:
@@ -495,9 +455,11 @@ func (pm *ProcessManager) handleDecodedTrace(e *traceEvent,
 		ExtraMeta:      procMeta.ExtraMeta,
 	}
 
+	pm.frameCache.MaybeRotate()
+
 	pid := e.PID
 	trace := &libpf.Trace{
-		Frames:       make(libpf.Frames, 0, len(e.KernelFrames)+int(e.NumFrames)),
+		Frames:       libpf.NewFrames(pm.frameCache.ActiveTable(), len(e.KernelFrames)+int(e.NumFrames)),
 		CustomLabels: e.CustomLabels,
 	}
 
@@ -510,36 +472,10 @@ func (pm *ProcessManager) handleDecodedTrace(e *traceEvent,
 		cacheMiss += misses
 	}
 
-	for frames := libpf.EbpfFrame(e.FrameData); len(frames) > 0; frames = frames[frames.Length():] {
-		frame := frames[:frames.Length()]
-		if frame.Flags().Error() {
-			if !pm.filterErrorFrames {
-				trace.Frames.Append(&libpf.Frame{
-					Type:            frame.Type().Error(),
-					AddressOrLineno: libpf.AddressOrLineno(frame.Data()),
-				})
-			}
-			continue
-		}
+	userHits, userMisses := pm.appendUserFrames(pid, e.FrameData, &trace.Frames)
+	cacheHit += userHits
+	cacheMiss += userMisses
 
-		oldLen := len(trace.Frames)
-		key := frameCacheKey{}
-		if frame.Flags().PIDSpecific() {
-			key.pid = pid
-		}
-		copy(key.data[:], frame)
-		if cached, ok := pm.frameCache.Get(key); ok {
-			// Fast path
-			cacheHit++
-			trace.Frames = append(trace.Frames, cached...)
-		} else {
-			// Slow path: convert trace.
-			if pm.convertFrame(pid, frame, &trace.Frames) {
-				cacheMiss++
-				pm.frameCache.Add(key, slices.Clone(trace.Frames[oldLen:len(trace.Frames)]))
-			}
-		}
-	}
 	if cacheMiss != 0 {
 		pm.frameCacheMiss.Add(cacheMiss)
 	}
@@ -552,4 +488,63 @@ func (pm *ProcessManager) handleDecodedTrace(e *traceEvent,
 	}
 
 	return trace, meta
+}
+
+func (pm *ProcessManager) appendUserFrames(
+	pid libpf.PID,
+	frameData []uint64,
+	dst *libpf.Frames,
+) (uint64, uint64) {
+	var cacheHit, cacheMiss uint64
+	for frames := libpf.EbpfFrame(frameData); len(frames) > 0; frames = frames[frames.Length():] {
+		hit, miss := pm.appendUserFrame(pid, frames[:frames.Length()], dst)
+		cacheHit += hit
+		cacheMiss += miss
+	}
+	return cacheHit, cacheMiss
+}
+
+func (pm *ProcessManager) appendUserFrame(
+	pid libpf.PID,
+	frame libpf.EbpfFrame,
+	dst *libpf.Frames,
+) (uint64, uint64) {
+	if frame.Flags().Error() {
+		if !pm.filterErrorFrames {
+			dst.Append(&libpf.Frame{
+				Type:            frame.Type().Error(),
+				AddressOrLineno: libpf.AddressOrLineno(frame.Data()),
+			})
+		}
+		return 0, 0
+	}
+
+	oldLen := dst.Len()
+	key := buildFrameCacheKey(pid, frame)
+	if pm.frameCache.AppendTo(&key, dst) {
+		return 1, 0
+	}
+	if pm.convertFrame(pid, frame, dst) {
+		pm.frameCache.Add(&key, dst.IDs()[oldLen:])
+		return 0, 1
+	}
+	return 0, 0
+}
+
+func buildFrameCacheKey(pid libpf.PID, frame libpf.EbpfFrame) frameCacheKey {
+	var key frameCacheKey
+	if frame.Flags().PIDSpecific() {
+		key.pid = pid
+	}
+	// Copy up to 3 words in registers to avoid runtime.memmove on every frame.
+	if len(frame) > 0 {
+		key.data[0] = frame[0]
+	}
+	if len(frame) > 1 {
+		key.data[1] = frame[1]
+	}
+	if len(frame) > 2 {
+		key.data[2] = frame[2]
+	}
+	return key
 }

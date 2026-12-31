@@ -89,7 +89,7 @@ func TestBaseReporterGenerate(t *testing.T) {
 
 	trace1 := &libpf.Trace{
 		Frames: func() libpf.Frames {
-			frames := make(libpf.Frames, 0, 3)
+			frames := libpf.MakeFrames(3)
 			frames.Append(&libpf.Frame{
 				Type:            libpf.KernelFrame,
 				AddressOrLineno: 0x1000,
@@ -111,7 +111,7 @@ func TestBaseReporterGenerate(t *testing.T) {
 
 	trace2 := &libpf.Trace{
 		Frames: func() libpf.Frames {
-			frames := make(libpf.Frames, 0, 2)
+			frames := libpf.MakeFrames(2)
 			frames.Append(&libpf.Frame{
 				Type:            libpf.NativeFrame,
 				AddressOrLineno: 0x4000,
@@ -313,7 +313,7 @@ func serviceAttrs(name string) attribute.Set {
 }
 
 func singleNativeFrameTrace() *libpf.Trace {
-	frames := make(libpf.Frames, 0, 1)
+	frames := libpf.MakeFrames(1)
 	frames.Append(&libpf.Frame{
 		Type:            libpf.NativeFrame,
 		AddressOrLineno: 0x100,
@@ -477,7 +477,7 @@ func TestProcessMetaEnricherPipeline(t *testing.T) {
 
 func TestCustomLabelsArePartOfSampleIdentity(t *testing.T) {
 	reporter := createTestBaseReporter(t, nil)
-	frames := make(libpf.Frames, 0, 1)
+	frames := libpf.MakeFrames(1)
 	frames.Append(&libpf.Frame{
 		Type:            libpf.GoFrame,
 		AddressOrLineno: 42,
@@ -569,8 +569,8 @@ func TestInterpretedFramesArePartOfSampleIdentity(t *testing.T) {
 	}].Events[profileTypeSampling]
 	timestampsByName := make(map[string]int, len(events))
 	for _, event := range events {
-		require.Len(t, event.Frames, 1)
-		timestampsByName[event.Frames[0].Value().FunctionName.String()] = len(event.Timestamps)
+		require.Equal(t, 1, event.Frames.Len())
+		timestampsByName[event.Frames.At(0).FunctionName.String()] = len(event.Timestamps)
 	}
 	require.Equal(t, map[string]int{"main": 2, "work": 1}, timestampsByName)
 }

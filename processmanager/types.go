@@ -105,9 +105,8 @@ type ProcessManager struct {
 	elfInfoCache *lru.LRU[util.OnDiskFileIdentifier, elfInfo]
 
 	// frameCache stores mappings from BPF frames or raw kernel frame addresses to
-	// the symbolized frames. This avoids re-doing symbolization of frames that we
-	// have recently seen already.
-	frameCache *lru.LRU[frameCacheKey, libpf.Frames]
+	// symbolized FrameIDs in the active 2-generation FrameTable.
+	frameCache *frameCache
 
 	// kernelSymbols resolves raw kernel frame addresses.
 	kernelSymbols kallsyms.Resolver
@@ -163,13 +162,11 @@ type ProcessManager struct {
 	// lifecycleCancel stops the auxiliary goroutines started by New.
 	lifecycleCancel context.CancelFunc
 
-	// customLabels validates custom label keys/values pulled from eBPF and
-	// tracks how many were dropped due to invalid UTF-8.
-	customLabels customLabelValidator
-
-	// threadLabels resolves thread-context label payloads and tracks how many
-	// were dropped.
-	threadLabels threadLabelResolver
+	// traceLabels decodes and validates Go and thread-context labels from eBPF.
+	traceLabels struct {
+		custom customLabelValidator
+		thread threadLabelResolver
+	}
 }
 
 // attachedInterpreter is an interpreter attached to a process.

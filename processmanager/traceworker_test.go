@@ -82,8 +82,8 @@ func TestHandleTraceSyncProcessesSubmittedTrace(t *testing.T) {
 	require.NoError(t, pm.HandleTraceSync(testRecord(t, originID, 123)))
 
 	require.Len(t, capture.traces, 1)
-	require.Len(t, capture.traces[0].Frames, 1)
-	frame := capture.traces[0].Frames[0].Value()
+	require.Equal(t, 1, capture.traces[0].Frames.Len())
+	frame := capture.traces[0].Frames.At(0)
 	require.Equal(t, libpf.NativeFrame, frame.Type)
 	require.Equal(t, libpf.AddressOrLineno(21), frame.AddressOrLineno)
 }

@@ -237,8 +237,8 @@ func TestSymbolizeDynamicMethod(t *testing.T) {
 			var mapping libpf.FrameMapping
 			err = instance.Symbolize(ebpfFrame, &frames, mapping)
 			require.NoError(t, err)
-			require.Len(t, frames, 1)
-			frame := frames[0].Value()
+			require.Equal(t, 1, frames.Len())
+			frame := frames.At(0)
 			assert.Equal(t, tt.wantName, frame.FunctionName.String())
 			if tt.withModule {
 				assert.Equal(t, moduleName, frame.SourceFile)

@@ -146,7 +146,7 @@ func stringFromView(v ViewAtReader, offs, endOff int64) ([]byte, bool, error) {
 // The returned string may alias the internal storage of the reader: it is
 // only valid until the next read operation on the reader, and the caller
 // must clone it if it is kept any longer. Interning it with libpf.Intern is
-// safe, as unique.Make clones the string on insertion. Strings spanning
+// safe, as libpf.Intern clones the string on insertion. Strings spanning
 // multiple views are assembled into a fresh buffer and own their memory.
 // ErrNoString is returned if offs is invalid or the string is not
 // terminated within the given bounds.

@@ -101,9 +101,8 @@ type traceReporter struct {
 
 func (t *traceReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceEventMeta) error {
 	t.frames = nil
-	frames := make([]string, 0, len(trace.Frames))
-	for _, f := range trace.Frames {
-		frame := f.Value()
+	frames := make([]string, 0, trace.Frames.Len())
+	for frame := range trace.Frames.All() {
 		frameText, err := formatFrame(&frame)
 		if err != nil {
 			return err
